@@ -1,21 +1,9 @@
 import { NextResponse } from "next/server";
 import * as cheerio from "cheerio";
+import antiBot from "@/lib/anti-bot-config";
 
-// User-agents étendus pour éviter les blocs
-const UAS = [
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1.1 Safari/605.1.15",
-];
-
-function randomUA() {
-  return UAS[Math.floor(Math.random() * UAS.length)];
-}
+// Configuration du niveau de debug
+antiBot.setDebugLevel(antiBot.DEBUG_LEVELS.INFO);
 
 // Randomiser le nombre de résultats pour éviter la détection
 function randomNum() {
@@ -141,38 +129,67 @@ function extractLocalPack($) {
   return localPack;
 }
 
-// Fonction avec retry et exponential backoff
-async function fetchWithRetry(url, headers, maxRetries = 4) {
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      const res = await fetch(url, { headers });
-      if (res.ok) return res;
+// Fonction avec retry et exponential backoff amélioré
+async function fetchWithRetry(url, headers, maxRetries = 5) {
+  return antiBot.retryWithBackoff(
+    async (attempt) => {
+      antiBot.log(antiBot.DEBUG_LEVELS.DEBUG, "FETCH", `Fetching ${url}`);
 
-      // Si erreur serveur, retry
-      if (res.status >= 500 && attempt < maxRetries) {
-        const delay = Math.pow(2, attempt) * 1000; // 1s, 2s, 4s, 8s
-        await new Promise(resolve => setTimeout(resolve, delay));
-        continue;
+      // Ajouter un délai humain aléatoire avant chaque requête (sauf la première)
+      if (attempt > 0) {
+        const humanDelay = antiBot.getHumanDelay();
+        antiBot.log(antiBot.DEBUG_LEVELS.DEBUG, "DELAY", `Waiting ${humanDelay}ms before retry`);
+        await antiBot.sleep(humanDelay);
       }
 
-      return res;
-    } catch (error) {
-      if (attempt < maxRetries) {
-        const delay = Math.pow(2, attempt) * 1000;
-        await new Promise(resolve => setTimeout(resolve, delay));
-        continue;
+      const res = await fetch(url, {
+        headers,
+        // Ajouter timeout de 30 secondes
+        signal: AbortSignal.timeout(30000)
+      });
+
+      // Vérifier si on est bloqué
+      const html = await res.text();
+
+      if (antiBot.detectBlocking(html, url)) {
+        antiBot.log(antiBot.DEBUG_LEVELS.ERROR, "BLOCKING", "⛔ Google blocking detected! Rotating identity...");
+        throw new Error('BLOCKED_BY_GOOGLE');
       }
-      throw error;
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+      }
+
+      return { res, html };
+    },
+    {
+      maxRetries,
+      initialDelay: 2000,
+      maxDelay: 16000,
+      factor: 2,
+      onRetry: async (attempt, error) => {
+        antiBot.log(antiBot.DEBUG_LEVELS.WARN, "RETRY", `Retry ${attempt + 1}/${maxRetries} after error: ${error.message}`);
+      }
     }
-  }
+  );
 }
 
 export async function POST(req) {
+  const startTime = Date.now();
+
   try {
-    const { query, mode = 'deep' } = await req.json();
+    const { query, mode = 'deep', debugLevel } = await req.json();
+
+    // Permettre le changement du niveau de debug à la volée
+    if (debugLevel) {
+      antiBot.setDebugLevel(antiBot.DEBUG_LEVELS[debugLevel] || antiBot.DEBUG_LEVELS.INFO);
+    }
+
     if (!query) {
       return NextResponse.json({ error: "Missing query" }, { status: 400 });
     }
+
+    antiBot.log(antiBot.DEBUG_LEVELS.INFO, "SCRAPE_START", `Starting scrape for query: "${query}" (mode: ${mode})`);
 
     // Encodage sécurisé
     const q = encodeURIComponent(query);
@@ -181,24 +198,60 @@ export async function POST(req) {
     // Construction URL avec paramètres anti-détection
     let url = `https://www.google.fr/search?hl=fr&gl=fr&num=${num}&q=${q}`;
 
-    const headers = {
-      "User-Agent": randomUA(),
-      "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-      "Accept-Encoding": "gzip, deflate, br",
-      "DNT": "1",
-      "Connection": "keep-alive",
-      "Upgrade-Insecure-Requests": "1",
-    };
+    // Générer des headers réalistes avec le nouveau module
+    const userAgent = antiBot.getRandomUserAgent();
+    const headers = antiBot.generateRealisticHeaders(userAgent);
 
-    let res = await fetchWithRetry(url, headers);
-    let html = await res.text();
+    antiBot.log(antiBot.DEBUG_LEVELS.DEBUG, "REQUEST", "Request details", {
+      url,
+      userAgent: userAgent.ua.substring(0, 60) + '...',
+      numResults: num
+    });
 
-    // Fallback vers .com si échec sur .fr
-    if (!res.ok || html.includes('unusual traffic')) {
-      url = url.replace('google.fr', 'google.com');
-      res = await fetchWithRetry(url, headers);
-      html = await res.text();
+    // Récupérer les cookies précédents si disponibles
+    const storedCookies = antiBot.getCookies('google.fr');
+    if (storedCookies) {
+      headers['Cookie'] = storedCookies.map(c => `${c.name}=${c.value}`).join('; ');
+      antiBot.log(antiBot.DEBUG_LEVELS.DEBUG, "COOKIES", `Using ${storedCookies.length} stored cookies`);
+    }
+
+    let result;
+    let html;
+
+    try {
+      result = await fetchWithRetry(url, headers);
+      html = result.html;
+    } catch (error) {
+      // Fallback vers .com si échec sur .fr
+      if (error.message === 'BLOCKED_BY_GOOGLE' || html?.includes('unusual traffic')) {
+        antiBot.log(antiBot.DEBUG_LEVELS.WARN, "FALLBACK", "Switching from google.fr to google.com");
+        url = url.replace('google.fr', 'google.com');
+
+        // Régénérer des headers complètement différents
+        const newUserAgent = antiBot.getRandomUserAgent();
+        const newHeaders = antiBot.generateRealisticHeaders(newUserAgent);
+
+        // Attendre un délai humain avant de réessayer
+        const humanDelay = antiBot.getHumanDelay();
+        antiBot.log(antiBot.DEBUG_LEVELS.INFO, "DELAY", `Waiting ${humanDelay}ms before fallback request`);
+        await antiBot.sleep(humanDelay);
+
+        result = await fetchWithRetry(url, newHeaders);
+        html = result.html;
+      } else {
+        throw error;
+      }
+    }
+
+    // Sauvegarder les nouveaux cookies
+    const setCookieHeaders = result.res.headers.get('set-cookie');
+    if (setCookieHeaders) {
+      const cookies = setCookieHeaders.split(',').map(c => {
+        const [nameValue] = c.split(';');
+        const [name, value] = nameValue.split('=');
+        return { name: name.trim(), value: value.trim() };
+      });
+      antiBot.saveCookies('google.fr', cookies);
     }
 
     const $ = cheerio.load(html);
@@ -229,15 +282,42 @@ export async function POST(req) {
       localPack = extractLocalPack($);
     }
 
+    const duration = Date.now() - startTime;
+
+    antiBot.log(antiBot.DEBUG_LEVELS.INFO, "SCRAPE_SUCCESS", `✅ Scrape completed in ${duration}ms`, {
+      resultsFound: results.length,
+      mode,
+      hasSerpFeatures: mode === 'deep',
+      duration: `${duration}ms`
+    });
+
     return NextResponse.json({
       query,
       results,
       serpFeatures: mode === 'deep' ? serpFeatures : undefined,
       localPack: mode === 'deep' ? localPack : undefined,
       mode,
+      metadata: {
+        scrapeDuration: duration,
+        resultsCount: results.length,
+        timestamp: new Date().toISOString()
+      }
     });
   } catch (err) {
-    console.error(err);
-    return NextResponse.json({ error: "Scrape failed", details: err.message }, { status: 500 });
+    const duration = Date.now() - startTime;
+
+    antiBot.log(antiBot.DEBUG_LEVELS.ERROR, "SCRAPE_ERROR", `❌ Scrape failed after ${duration}ms`, {
+      error: err.message,
+      stack: err.stack
+    });
+
+    return NextResponse.json({
+      error: "Scrape failed",
+      details: err.message,
+      metadata: {
+        failedAfter: duration,
+        timestamp: new Date().toISOString()
+      }
+    }, { status: 500 });
   }
 }
