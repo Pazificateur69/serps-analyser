@@ -1,20 +1,55 @@
 import { NextResponse } from "next/server";
+import * as cheerio from "cheerio";
 
-// --- Scraper externe sur port 4000 ---
+// Quelques user-agents pour limiter les blocages
+const UAS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+];
+
+function randomUA() {
+  return UAS[Math.floor(Math.random() * UAS.length)];
+}
+
+// --- Scraping d'une SERP Google pour une requête ---
 async function scrapeSerp(query) {
-  const res = await fetch("http://localhost:4000/scrape", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query })
+  if (!query) return { query: "", results: [] };
+
+  const q = encodeURIComponent(query);
+  const url = `https://www.google.com/search?hl=fr&num=10&q=${q}`;
+
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": randomUA(),
+      "Accept-Language": "fr-FR,fr;q=0.9",
+    },
   });
 
-  if (!res.ok) {
-    console.error("❌ Erreur scraper externe :", res.status);
-    return { query, results: [] };
-  }
+  const html = await res.text();
+  const $ = cheerio.load(html);
 
-  const data = await res.json();
-  return { query, results: data.results || [] };
+  const results = [];
+
+  $("div.g").each((i, el) => {
+    const title = $(el).find("h3").text();
+    const link = $(el).find("a").attr("href");
+    const snippet =
+      $(el).find(".VwiC3b").text() ||
+      $(el).find(".IsZvec").text() ||
+      "";
+
+    if (title && link) {
+      results.push({
+        position: i + 1,
+        title,
+        link,
+        snippet,
+      });
+    }
+  });
+
+  return { query, results };
 }
 
 // -------------------------------
@@ -77,6 +112,7 @@ function buildUrlStats(serps) {
           url: r.link,
           queries: new Set(),
           positions: {},
+          titles: {},
         });
       }
       const item = urlMap.get(r.link);
@@ -114,10 +150,61 @@ function buildUrlStats(serps) {
   };
 }
 
-// -------------------------------
-// Recommandation SEO
-// -------------------------------
+// --- Calcul du score de clustering global (0-100) ---
+function calculateGlobalClusteringScore(pairs, serps) {
+  if (pairs.length === 0) return 0;
+
+  // Moyenne pondérée des scores de similarité
+  const avgExact = pairs.reduce((sum, p) => sum + p.similarity.exactPercent, 0) / pairs.length;
+  const avgCommon = pairs.reduce((sum, p) => sum + p.similarity.commonPercent, 0) / pairs.length;
+  const avgTitles = pairs.reduce((sum, p) => sum + p.similarity.titlesPercent, 0) / pairs.length;
+  const avgSnippets = pairs.reduce((sum, p) => sum + p.similarity.snippetsPercent, 0) / pairs.length;
+
+  // Score global pondéré (URLs communes = plus important que exact match)
+  const score = Math.round(
+    avgCommon * 0.4 +    // 40% pour URLs communes
+    avgTitles * 0.3 +    // 30% pour titres communs
+    avgExact * 0.2 +     // 20% pour exact match
+    avgSnippets * 0.1    // 10% pour snippets
+  );
+
+  // Déterminer les groupes
+  let clusterType = 'mixed';
+  let dominantGroup = [];
+  let satelliteGroup = [];
+
+  if (score >= 60) {
+    clusterType = 'unique_cluster';
+    dominantGroup = serps.map((s, i) => i);
+    satelliteGroup = [];
+  } else if (score <= 30) {
+    clusterType = 'separate_clusters';
+    dominantGroup = [0];
+    satelliteGroup = serps.slice(1).map((_, i) => i + 1);
+  } else {
+    clusterType = 'mixed';
+    // On met la requête avec le plus de résultats communs en dominant
+    dominantGroup = [0];
+    satelliteGroup = serps.slice(1).map((_, i) => i + 1);
+  }
+
+  return {
+    score,
+    clusterType,
+    dominantGroup,
+    satelliteGroup,
+    details: {
+      avgExact,
+      avgCommon,
+      avgTitles,
+      avgSnippets,
+    },
+  };
+}
+
+// --- Recommandation SEO globale ---
 function buildRecommendation(pairs) {
+  // pairs = [ { i, j, similarity }, ... ]
   if (pairs.length === 0) {
     return {
       type: "not_enough_data",
@@ -134,21 +221,22 @@ function buildRecommendation(pairs) {
     pairs.reduce((sum, p) => sum + p.similarity.titlesPercent, 0) /
     pairs.length;
 
+  // ultra simple, à adapter selon ton feeling
   if (avgCommon >= 60 && avgTitles >= 50) {
     return {
       type: "one_page",
       label: "Une seule page ciblée",
       message:
-        "Les SERPs sont très proches. Une seule page optimisée suffit.",
+        "Les SERPs sont très proches. Vous pouvez généralement traiter ces requêtes sur une seule page bien structurée (Hn, blocs, FAQ…).",
     };
   }
 
-  if (avgCommon <= 30 && avgTitles <= 30) {
+  if (score <= 30) {
     return {
       type: "multiple_pages",
       label: "Plusieurs pages distinctes",
       message:
-        "Les SERPs sont très différentes. Créez plusieurs pages dédiées.",
+        "Les SERPs sont peu communes. Il est recommandé de créer plusieurs pages dédiées, chacune optimisée pour son intention de recherche.",
     };
   }
 
@@ -156,7 +244,7 @@ function buildRecommendation(pairs) {
     type: "mixed",
     label: "Cas intermédiaire",
     message:
-      "Les SERPs sont mixtes. Envisagez une page principale + pages satellites.",
+      "Les SERPs présentent des recoupements mais aussi des différences. Une stratégie mixte est à envisager : une page principale + des pages satellites ou sections très différenciées.",
   };
 }
 
@@ -165,7 +253,7 @@ function buildRecommendation(pairs) {
 // -------------------------------
 export async function POST(req) {
   try {
-    const { q1, q2, q3 } = await req.json();
+    const { q1, q2, q3, mode = 'deep' } = await req.json();
 
     const queries = [q1, q2, q3].filter((q) => q && q.trim().length > 0);
 
@@ -176,13 +264,12 @@ export async function POST(req) {
       );
     }
 
-    console.log("🔍 Appel au scraper externe (Node.js + Puppeteer Stealth)...");
+    // Scraping en série (tu peux paralléliser si tu veux être plus speed)
     const serps = [];
 
     for (let i = 0; i < queries.length; i++) {
-      console.log(" → Scraping :", queries[i]);
-      const data = await scrapeSerp(queries[i]);
-      serps.push(data);
+      const s = await scrapeSerp(queries[i]);
+      serps.push(s);
     }
 
     const pairs = [];
@@ -202,7 +289,10 @@ export async function POST(req) {
     }
 
     const urlStats = buildUrlStats(serps);
-    const recommendation = buildRecommendation(pairs);
+    const clusteringScore = calculateGlobalClusteringScore(pairs, serps);
+    const recommendation = buildRecommendation(pairs, clusteringScore);
+    const commonKeywords = extractCommonKeywords(serps);
+    const entities = extractEntities(serps);
 
     return NextResponse.json({
       queries,
@@ -210,11 +300,17 @@ export async function POST(req) {
       pairs,
       urlStats,
       recommendation,
+      intents,
+      pageTypesAnalysis,
+      clusteringScore,
+      commonKeywords,
+      entities,
+      mode,
     });
   } catch (error) {
     console.error("❌ API ERROR :", error);
     return NextResponse.json(
-      { error: "Erreur serveur : " + error.message },
+      { error: "Erreur lors de l'analyse." },
       { status: 500 }
     );
   }
